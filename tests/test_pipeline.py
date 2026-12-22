@@ -1,4 +1,5 @@
 import io
+import urllib.error
 from datetime import date
 
 import pytest
@@ -83,4 +84,53 @@ def test_layout_diferente_interrompe_sem_deixar_arquivo(tmp_path):
     with pytest.raises(ValueError, match="mudou o layout"):
         extrair.baixar_ano(2024, tmp_path, abrir=servidor)
 
+    assert list(tmp_path.iterdir()) == []
+
+
+class ServidorInstavel(ServidorFalso):
+    """Falha nas primeiras chamadas com o erro dado e depois responde normalmente."""
+
+    def __init__(self, conteudo: bytes, falhas: list[Exception]):
+        super().__init__(conteudo)
+        self.falhas = list(falhas)
+
+    def __call__(self, url, timeout):
+        self.urls.append(url)
+        if self.falhas:
+            raise self.falhas.pop(0)
+        return io.BytesIO(self.conteudo)
+
+
+def erro_http(codigo: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://ons", codigo, "erro", {}, None)
+
+
+def test_repete_o_download_em_falha_passageira(tmp_path):
+    servidor = ServidorInstavel(CSV_OK, [urllib.error.URLError("timeout"), erro_http(503)])
+    esperas: list[float] = []
+
+    destino = extrair.baixar_ano(2024, tmp_path, abrir=servidor, esperar=esperas.append)
+
+    assert destino.read_bytes() == CSV_OK
+    assert len(servidor.urls) == 3
+    assert esperas == [2, 4]
+
+
+def test_nao_repete_erro_http_do_cliente(tmp_path):
+    servidor = ServidorInstavel(CSV_OK, [erro_http(404)])
+
+    with pytest.raises(urllib.error.HTTPError):
+        extrair.baixar_ano(2024, tmp_path, abrir=servidor, esperar=lambda _: None)
+
+    assert len(servidor.urls) == 1
+
+
+def test_desiste_depois_do_limite_de_tentativas(tmp_path):
+    falhas = [urllib.error.URLError("fora do ar")] * extrair.TENTATIVAS
+    servidor = ServidorInstavel(CSV_OK, falhas)
+
+    with pytest.raises(urllib.error.URLError):
+        extrair.baixar_ano(2024, tmp_path, abrir=servidor, esperar=lambda _: None)
+
+    assert len(servidor.urls) == extrair.TENTATIVAS
     assert list(tmp_path.iterdir()) == []

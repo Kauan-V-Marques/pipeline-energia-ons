@@ -1,6 +1,8 @@
 """Extração: baixa a curva de carga horária do bucket público do ONS (licença CC-BY)."""
 
 import logging
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -8,9 +10,34 @@ log = logging.getLogger("pipeline.extrair")
 
 URL = "https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/curva-carga-ho/CURVA_CARGA_{ano}.csv"
 COLUNAS_ESPERADAS = "id_subsistema;nom_subsistema;din_instante;val_cargaenergiahomwmed"
+TENTATIVAS = 3
 
 
-def baixar_ano(ano: int, pasta: Path, forcar: bool = False, abrir=urllib.request.urlopen) -> Path:
+def _ler_com_tentativas(url: str, abrir, esperar=time.sleep, tentativas: int = TENTATIVAS) -> bytes:
+    """Lê a URL repetindo em falhas de rede passageiras (espera 2s, 4s, ... entre tentativas).
+
+    Erros HTTP 4xx (ex.: ano ainda não publicado) não são repetidos: tentar de novo não resolve.
+    """
+    for tentativa in range(1, tentativas + 1):
+        try:
+            with abrir(url, timeout=60) as resposta:
+                return resposta.read()
+        except urllib.error.HTTPError as erro:
+            if erro.code < 500 or tentativa == tentativas:
+                raise
+            motivo = f"HTTP {erro.code}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as erro:
+            if tentativa == tentativas:
+                raise
+            motivo = str(erro)
+        log.warning("Falha ao baixar %s (%s), tentativa %d/%d", url, motivo, tentativa, tentativas)
+        esperar(2**tentativa)
+    raise AssertionError("inalcançável")
+
+
+def baixar_ano(
+    ano: int, pasta: Path, forcar: bool = False, abrir=urllib.request.urlopen, esperar=time.sleep
+) -> Path:
     """Baixa um ano (pula se já existe, a não ser que forcar=True) e confere o cabeçalho."""
     destino = pasta / f"CURVA_CARGA_{ano}.csv"
     if destino.exists() and not forcar:
@@ -18,8 +45,7 @@ def baixar_ano(ano: int, pasta: Path, forcar: bool = False, abrir=urllib.request
         return destino
 
     pasta.mkdir(parents=True, exist_ok=True)
-    with abrir(URL.format(ano=ano), timeout=60) as resposta:
-        conteudo = resposta.read()
+    conteudo = _ler_com_tentativas(URL.format(ano=ano), abrir, esperar)
 
     cabecalho = conteudo.decode("utf-8-sig").splitlines()[0].strip()
     if cabecalho != COLUNAS_ESPERADAS:
