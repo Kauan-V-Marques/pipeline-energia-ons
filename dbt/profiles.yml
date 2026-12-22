@@ -3,5 +3,6 @@ energia:
   outputs:
     dev:
       type: duckdb
-      path: ../dados/energia.duckdb
+      # ENERGIA_DUCKDB lets tests build into a temporary database
+      path: "{{ env_var('ENERGIA_DUCKDB', '../dados/energia.duckdb') }}"
       threads: 4

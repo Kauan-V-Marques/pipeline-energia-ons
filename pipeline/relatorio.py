@@ -1,14 +1,34 @@
-"""Gera o relatório web (HTML estático com gráficos Plotly) a partir dos marts."""
+"""Builds the web report (static HTML with Plotly charts) from the dbt marts and analyses."""
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
 import plotly.graph_objects as go
 
+from pipeline.feriados import pascoa
+
 CORES = {"SE": "#2563eb", "S": "#16a34a", "NE": "#f59e0b", "N": "#dc2626"}
 NOMES = {"SE": "Sudeste/Centro-Oeste", "S": "Sul", "NE": "Nordeste", "N": "Norte"}
 TIPOS_DIA = {"Dia útil": "#2563eb", "Fim de semana": "#16a34a", "Feriado": "#dc2626"}
+MESES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
+# Known events that explain some anomalies (shown next to the detected days)
+EVENTOS = [
+    (date(2018, 5, 21), date(2018, 6, 3), "Greve dos caminhoneiros"),
+    (date(2020, 3, 16), date(2020, 7, 31), "Restrições da pandemia"),
+]
+EFEITOS_ROTULOS = {
+    "terça": "Terça (vs segunda)",
+    "quarta": "Quarta (vs segunda)",
+    "quinta": "Quinta (vs segunda)",
+    "sexta": "Sexta (vs segunda)",
+    "sábado": "Sábado (vs segunda)",
+    "domingo": "Domingo (vs segunda)",
+    "feriado": "Feriado nacional",
+    "ponto_facultativo": "Ponto facultativo",
+    "fim_de_ano": "Semana do Natal ao Ano-Novo",
+    "pandemia": "Restrições da pandemia (2020)",
+}
 LAYOUT = dict(
     template="plotly_white",
     font=dict(family="Inter, system-ui, sans-serif", size=13),
@@ -79,7 +99,7 @@ def grafico_mapa_calor(conn, ano: int) -> go.Figure:
     matriz = [[0.0] * 24 for _ in range(12)]
     for mes, hora, valor in linhas:
         matriz[mes - 1][hora] = round(valor, 1)
-    meses = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
+    meses = MESES
     fig = go.Figure(
         go.Heatmap(
             z=matriz,
@@ -133,6 +153,200 @@ def grafico_pandemia(conn) -> go.Figure:
     return fig
 
 
+def grafico_sazonalidade(conn) -> go.Figure:
+    """Seasonality index by month for each subsystem and for the SIN (1 = annual average)."""
+    linhas = _consulta(
+        conn,
+        """
+        SELECT id_subsistema, mes, indice_sazonal FROM main_analises.agg_sazonalidade_mensal
+        ORDER BY id_subsistema, mes
+    """,
+    )
+    fig = go.Figure()
+    for sub in ["SIN", "SE", "S", "NE", "N"]:
+        pontos = [(MESES[m - 1], v) for s, m, v in linhas if s == sub]
+        fig.add_scatter(
+            x=[m for m, _ in pontos],
+            y=[v for _, v in pontos],
+            name="SIN (Brasil)" if sub == "SIN" else NOMES[sub],
+            line=dict(color=CORES.get(sub, "#0f172a"), width=4 if sub == "SIN" else 2),
+            mode="lines+markers",
+        )
+    fig.add_hline(y=1, line_dash="dot", line_color="#94a3b8")
+    fig.update_layout(
+        title="Sazonalidade: carga de cada mês em relação à média do ano",
+        yaxis_title="índice (1 = média anual)",
+        yaxis=dict(tickformat=".2f"),
+        **LAYOUT,
+    )
+    return fig
+
+
+def grafico_efeitos_calendario(conn) -> go.Figure:
+    """Calendar effects learned by the forecast model (% change in the daily energy)."""
+    linhas = _consulta(
+        conn,
+        "SELECT variavel, efeito_pct FROM main_analises.efeitos_calendario WHERE variavel <> 'crescimento_anual'",
+    )
+    linhas = sorted(linhas, key=lambda linha: linha[1])
+    fig = go.Figure(
+        go.Bar(
+            x=[v for _, v in linhas],
+            y=[EFEITOS_ROTULOS.get(n, n) for n, _ in linhas],
+            orientation="h",
+            marker_color=["#dc2626" if v < 0 else "#2563eb" for _, v in linhas],
+            text=[f"{v:+.1f}%".replace(".", ",") for _, v in linhas],
+            textposition="outside",
+            hovertemplate="%{y}: %{x:.1f}%<extra></extra>",
+        )
+    )
+    valores = [v for _, v in linhas] or [0]
+    fig.update_xaxes(range=[min(valores + [0]) - 4, max(valores + [0]) + 4])
+    fig.update_layout(
+        title="Efeito do calendário na energia diária (modelo de previsão)",
+        xaxis_title="variação na energia do dia (%)",
+        **{**LAYOUT, "hovermode": "closest", "margin": dict(l=220, r=40, t=50, b=50)},
+    )
+    return fig
+
+
+def _evento(dia: date) -> str:
+    for inicio, fim, nome in EVENTOS:
+        if inicio <= dia <= fim:
+            return nome
+    if (dia.month, dia.day) in ((12, 24), (12, 31)):
+        return "Véspera de Natal / Ano-Novo"
+    if dia == pascoa(dia.year) - timedelta(days=1):
+        return "Sábado de Aleluia (feriadão da Páscoa)"
+    return ""
+
+
+def grafico_anomalias(conn) -> go.Figure:
+    """Daily SIN energy with the detected anomalies highlighted."""
+    linhas = _consulta(
+        conn,
+        """
+        SELECT data, energia_gwh, energia_esperada_gwh, anomalia, tipo_desvio, desvio_pct, escore_z
+        FROM main_analises.anomalias_carga_diaria ORDER BY data
+    """,
+    )
+    fig = go.Figure()
+    fig.add_scatter(
+        x=[d for d, *_ in linhas],
+        y=[e for _, e, *_ in linhas],
+        name="Energia do dia",
+        line=dict(color="#94a3b8", width=1),
+        mode="lines",
+    )
+    grupos = (
+        ("Queda anômala", "Queda", "#dc2626"),
+        ("Alta anômala", "Alta", "#16a34a"),
+        ("Feriado (esperado)", "Feriado ou ponto facultativo", "#f59e0b"),
+    )
+    for nome, tipo, cor in grupos:
+        pontos = [linha for linha in linhas if linha[3] and linha[4] == tipo]
+        fig.add_scatter(
+            x=[p[0] for p in pontos],
+            y=[p[1] for p in pontos],
+            name=nome,
+            mode="markers",
+            marker=dict(color=cor, size=8, line=dict(color="#fff", width=1)),
+            customdata=[[p[2], p[5], p[6]] for p in pontos],
+            hovertemplate="%{x|%d/%m/%Y}: %{y:,.0f} GWh<br>esperado %{customdata[0]:,.0f} GWh"
+            " (%{customdata[1]:+.1f}%, z = %{customdata[2]:.1f})<extra></extra>",
+        )
+    fig.update_layout(
+        title="Detecção de anomalias na energia diária do SIN (GWh)",
+        yaxis_title="GWh/dia",
+        **{**LAYOUT, "hovermode": "closest"},
+    )
+    return fig
+
+
+def tabela_anomalias(conn, limite: int = 15) -> str:
+    """The most extreme anomalies that are not explained by a holiday, with known events next to them."""
+    linhas = _consulta(
+        conn,
+        f"""
+        SELECT data, tipo_dia, energia_gwh, energia_esperada_gwh, desvio_pct, escore_z
+        FROM main_analises.anomalias_carga_diaria
+        WHERE anomalia AND tipo_desvio <> 'Feriado ou ponto facultativo'
+        ORDER BY abs(escore_z) DESC LIMIT {limite}
+    """,
+    )
+    corpo = "".join(
+        f"<tr><td>{d:%d/%m/%Y}</td><td>{tipo}</td><td>{_br(real, 0)}</td><td>{_br(esperado, 0)}</td>"
+        f"<td>{'+' if desvio >= 0 else ''}{_br(desvio)}%</td><td>{_br(z)}</td><td>{_evento(d)}</td></tr>"
+        for d, tipo, real, esperado, desvio, z in sorted(linhas)
+    )
+    return (
+        "<table><thead><tr><th>Dia</th><th>Tipo de dia</th><th>GWh</th><th>Esperado</th><th>Desvio</th>"
+        f"<th>z</th><th>Contexto</th></tr></thead><tbody>{corpo}</tbody></table>"
+    )
+
+
+def grafico_previsao(conn) -> go.Figure:
+    """Backtest of the last year (actual vs forecast vs naive) followed by the forecast for the next year."""
+    backtest = _consulta(
+        conn,
+        """
+        SELECT data, energia_real_gwh, energia_prevista_gwh, energia_ingenua_gwh
+        FROM main_analises.backtest_previsao ORDER BY data
+    """,
+    )
+    futuro = _consulta(
+        conn,
+        """
+        SELECT data, energia_prevista_gwh, limite_inferior_gwh, limite_superior_gwh
+        FROM main_analises.previsao_carga_diaria ORDER BY data
+    """,
+    )
+    fig = go.Figure()
+    fig.add_scatter(
+        x=[d for d, *_ in backtest],
+        y=[r for _, r, _, _ in backtest],
+        name="Real",
+        line=dict(color="#0f172a", width=1.5),
+    )
+    fig.add_scatter(
+        x=[d for d, *_ in backtest],
+        y=[i for *_, i in backtest],
+        name="Ingênuo (mesmo dia da semana, ano anterior)",
+        line=dict(color="#94a3b8", width=1, dash="dot"),
+    )
+    fig.add_scatter(
+        x=[d for d, *_ in backtest],
+        y=[p for _, _, p, _ in backtest],
+        name="Modelo (backtest)",
+        line=dict(color="#2563eb", width=1.5),
+    )
+    datas = [d for d, *_ in futuro]
+    fig.add_scatter(
+        x=datas, y=[i for _, _, i, _ in futuro], line=dict(width=0), showlegend=False, hoverinfo="skip"
+    )
+    fig.add_scatter(
+        x=datas,
+        y=[s for *_, s in futuro],
+        fill="tonexty",
+        fillcolor="rgba(245, 158, 11, 0.25)",
+        line=dict(width=0),
+        name="Intervalo de 95%",
+        hoverinfo="skip",
+    )
+    fig.add_scatter(
+        x=datas, y=[p for _, p, _, _ in futuro], name="Previsão", line=dict(color="#f59e0b", width=1.5)
+    )
+    if futuro:
+        inicio = futuro[0][0] - timedelta(hours=12)
+        fig.add_vline(x=inicio, line_dash="dash", line_color="#475569")
+    fig.update_layout(
+        title="Previsão da energia diária do SIN: backtest no último ano e próximos 12 meses (GWh)",
+        yaxis_title="GWh/dia",
+        **LAYOUT,
+    )
+    return fig
+
+
 def tabela_picos(conn) -> str:
     linhas = _consulta(
         conn,
@@ -171,6 +385,23 @@ def indicadores(conn) -> dict:
         conn, f"SELECT max(carga_mwmed) / 1000 FROM main_marts.agg_sin_horario WHERE ano = {ano}"
     )[0][0]
     imputadas = _consulta(conn, "SELECT count(*) FROM main_marts.fato_carga_horaria WHERE imputado")[0][0]
+    previsao_twh, ano_previsao = _consulta(
+        conn,
+        """
+        SELECT sum(energia_prevista_gwh) / 1000, min(ano) FROM main_analises.previsao_carga_diaria
+        WHERE ano = (SELECT min(ano) FROM main_analises.previsao_carga_diaria)
+    """,
+    )[0]
+    mape_modelo, mape_ingenuo = _consulta(
+        conn, "SELECT mape_modelo_pct, mape_ingenuo_pct FROM main_analises.metricas_previsao"
+    )[0]
+    anomalias = _consulta(
+        conn,
+        """
+        SELECT count(*) FROM main_analises.anomalias_carga_diaria
+        WHERE anomalia AND tipo_desvio <> 'Feriado ou ponto facultativo'
+    """,
+    )[0][0]
     linhas = _consulta(conn, "SELECT count(*) FROM main_marts.fato_carga_horaria")[0][0]
     return {
         "ano": ano,
@@ -179,6 +410,11 @@ def indicadores(conn) -> dict:
         "pico_gw": pico,
         "linhas": linhas,
         "imputadas": imputadas,
+        "previsao_twh": previsao_twh,
+        "ano_previsao": ano_previsao,
+        "mape_modelo": mape_modelo,
+        "mape_ingenuo": mape_ingenuo,
+        "anomalias": anomalias,
     }
 
 
@@ -196,12 +432,22 @@ def gerar(banco: Path, destino: Path) -> Path:
             grafico_mapa_calor(conn, ano),
             grafico_pandemia(conn),
         ]
+        analises = [
+            grafico_sazonalidade(conn),
+            grafico_efeitos_calendario(conn),
+            grafico_anomalias(conn),
+        ]
+        anomalias = tabela_anomalias(conn)
+        previsao = grafico_previsao(conn)
         picos = tabela_picos(conn)
 
-    graficos = "".join(
-        f'<section class="card">{fig.to_html(full_html=False, include_plotlyjs="cdn" if i == 0 else False)}</section>'
-        for i, fig in enumerate(figuras)
-    )
+    def card(fig: go.Figure, primeiro: bool = False) -> str:
+        html_fig = fig.to_html(full_html=False, include_plotlyjs="cdn" if primeiro else False)
+        return f'<section class="card">{html_fig}</section>'
+
+    graficos = "".join(card(fig, i == 0) for i, fig in enumerate(figuras))
+    graficos_analises = "".join(card(fig) for fig in analises)
+    variacao_previsao = 100 * (ind["previsao_twh"] / ind["energia_twh"] - 1)
     html = f"""<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Carga de Energia no Brasil</title>
@@ -213,6 +459,7 @@ main {{ max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; display: gri
 .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }}
 .kpi, .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; }}
 .kpi strong {{ display: block; font-size: 26px; }} .kpi span {{ color: #64748b; font-size: 13px; }}
+h2.secao {{ margin: 18px 0 0; font-size: 22px; }} p.nota {{ margin: 0; color: #475569; }}
 table {{ width: 100%; border-collapse: collapse; }} th, td {{ padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: left; }}
 footer {{ color: #64748b; font-size: 13px; text-align: center; padding-bottom: 30px; }} a {{ color: #2563eb; }}
 </style></head><body>
@@ -230,6 +477,19 @@ footer {{ color: #64748b; font-size: 13px; text-align: center; padding-bottom: 3
 </div>
 {graficos}
 <section class="card"><h2 style="margin-top:0;font-size:18px">Maior pico de cada ano</h2>{picos}</section>
+<h2 class="secao">Sazonalidade, anomalias e previsão</h2>
+<p class="nota">Análises feitas no dbt (SQL e modelos Python) sobre a carga diária do SIN.</p>
+<div class="kpis">
+  <div class="kpi"><strong>{_br(ind["previsao_twh"])} TWh</strong>
+    <span>previsão para {ind["ano_previsao"]} ({"+" if variacao_previsao >= 0 else ""}{_br(variacao_previsao)}% sobre {ano})</span></div>
+  <div class="kpi"><strong>{_br(ind["mape_modelo"], 2)}%</strong>
+    <span>erro médio do modelo no backtest de {ano} (ingênuo: {_br(ind["mape_ingenuo"], 2)}%)</span></div>
+  <div class="kpi"><strong>{ind["anomalias"]}</strong><span>dias anômalos fora de feriados</span></div>
+</div>
+{card(previsao)}
+{graficos_analises}
+<section class="card"><h2 style="margin-top:0;font-size:18px">Dias mais anômalos (fora de feriados)</h2>
+<p class="nota">Energia comparada com a mediana do mesmo dia da semana nas 8 semanas anteriores.</p>{anomalias}</section>
 </main>
 <footer>Fonte: <a href="https://dados.ons.org.br/dataset/curva-carga">ONS · Curva de Carga Horária</a> (CC-BY).
 Pipeline: <a href="https://github.com/Kauan-V-Marques/pipeline-energia-ons">pipeline-energia-ons</a>.</footer>

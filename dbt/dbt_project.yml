@@ -13,6 +13,11 @@ vars:
   ano_fim: 2025
   # Acima disso o pipeline falha: muitas horas estimadas indicam problema na origem
   max_horas_imputadas: 100
+  # Anomaly detection: weeks of the same weekday in the baseline and |z-score| that flags an anomaly
+  semanas_linha_base: 8
+  limite_z_anomalia: 3.5
+  # The forecast must beat the seasonal naive baseline by at least this much MAPE (in %)
+  ganho_minimo_previsao_pct: 10
 
 models:
   energia:
@@ -22,6 +27,9 @@ models:
     marts:
       +materialized: table
       +schema: marts
+    analises:
+      +materialized: table
+      +schema: analises
 
 seeds:
   energia:

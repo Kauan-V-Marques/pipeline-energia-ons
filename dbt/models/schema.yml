@@ -56,3 +56,85 @@ models:
     description: Curva típica do dia por tipo de dia e ano.
   - name: agg_picos_sin
     description: As 10 horas de maior carga do SIN em cada ano.
+
+  - name: agg_sin_diario
+    description: SIN load per day (energy, mean, peak, minimum, load factor and peak hour).
+    columns:
+      - name: data
+        data_tests: [unique, not_null]
+      - name: energia_gwh
+        data_tests: [not_null]
+      - name: fator_carga
+        description: Mean load / peak load of the day, between 0 and 1.
+      - name: hora_pico
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+                quote: false
+
+  - name: agg_sazonalidade_mensal
+    description: >
+      Monthly seasonality index per subsystem and for the whole SIN (month mean / annual mean, averaged
+      over the complete years). 1.05 = that month runs 5% above the annual average.
+    data_tests:
+      - unicidade_composta:
+          arguments:
+            colunas: [id_subsistema, mes]
+    columns:
+      - name: id_subsistema
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["N", "NE", "S", "SE", "SIN"]
+      - name: indice_sazonal
+        data_tests: [not_null]
+
+  - name: agg_perfil_semanal
+    description: Energy of each weekday relative to the mean of its year (holidays excluded).
+    data_tests:
+      - unicidade_composta:
+          arguments:
+            colunas: [ano, dia_semana]
+
+  - name: anomalias_carga_diaria
+    description: >
+      Daily SIN energy compared to a robust baseline (median of the same weekday over the previous weeks).
+      Days whose deviation z-score exceeds the limit are flagged; holidays are flagged but marked as explained.
+    columns:
+      - name: data
+        data_tests: [unique, not_null]
+      - name: tipo_desvio
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["Queda", "Alta", "Feriado ou ponto facultativo"]
+
+  - name: backtest_previsao
+    description: >
+      Python model. Daily forecast for the last year of the period, trained only on the previous years,
+      next to the seasonal naive forecast (same weekday 364 days earlier).
+    columns:
+      - name: data
+        data_tests: [unique, not_null]
+      - name: energia_prevista_gwh
+        data_tests: [not_null]
+
+  - name: previsao_carga_diaria
+    description: Python model. Daily SIN energy forecast for the next year with a 95% interval.
+    config:
+      horizonte_dias: 365
+    columns:
+      - name: data
+        data_tests: [unique, not_null]
+      - name: energia_prevista_gwh
+        data_tests: [not_null]
+
+  - name: efeitos_calendario
+    description: Python model. % effect of each calendar variable (weekday, holiday, ...) on daily energy.
+    columns:
+      - name: variavel
+        data_tests: [unique, not_null]
+
+  - name: metricas_previsao
+    description: Backtest summary - MAPE of the model and of the naive baseline, RMSE, bias and interval coverage.
