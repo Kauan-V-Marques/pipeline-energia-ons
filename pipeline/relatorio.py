@@ -422,7 +422,40 @@ def _br(valor: float, casas: int = 1) -> str:
     return f"{valor:,.{casas}f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def gerar(banco: Path, destino: Path) -> Path:
+def secao_qualidade(resumo: dict | None) -> str:
+    """'Qualidade dos dados' section: raw contract, dbt tests and per-year completeness."""
+    if not resumo:
+        return ""
+    testes = resumo.get("dbt", {}).get("testes", {})
+    total = sum(testes.values())
+    aprovados = testes.get("pass", 0)
+    avisos = testes.get("warn", 0)
+    contrato = resumo.get("contrato_bruto", [])
+    validos = sum(c["valido"] for c in contrato)
+    anos = resumo.get("anos", [])
+    linhas = sum(a["linhas"] for a in anos)
+    esperadas = sum(a["linhas_esperadas"] for a in anos) or 1
+    corpo = "".join(
+        f"<tr><td>{a['ano']}</td><td>{_br(a['linhas'], 0)}</td><td>{_br(a['completude_pct'], 1)}%</td>"
+        f"<td>{a['horas_estimadas']}</td><td>{a['horas_duplicadas_na_origem'] if a['horas_duplicadas_na_origem'] is not None else '–'}</td>"
+        f"<td>{_br(a['carga_minima_mwmed'], 0)} – {_br(a['carga_maxima_mwmed'], 0)}</td></tr>"
+        for a in anos
+    )
+    aviso = f" · {avisos} aviso(s)" if avisos else ""
+    return f"""<h2 class="secao">Qualidade dos dados</h2>
+<p class="nota">Cada execução valida o contrato dos arquivos brutos, roda os testes do dbt e publica o resumo em
+<a href="qualidade.json">qualidade.json</a>.</p>
+<div class="kpis">
+  <div class="kpi"><strong>{aprovados}/{total}</strong><span>testes do dbt aprovados{aviso}</span></div>
+  <div class="kpi"><strong>{validos}/{len(contrato)}</strong><span>arquivos do ONS dentro do contrato</span></div>
+  <div class="kpi"><strong>{_br(100 * linhas / esperadas, 2)}%</strong><span>das horas esperadas presentes</span></div>
+</div>
+<section class="card"><h2 style="margin-top:0;font-size:18px">Completude por ano</h2>
+<table><thead><tr><th>Ano</th><th>Leituras</th><th>Completude</th><th>Horas estimadas</th>
+<th>Duplicadas na origem</th><th>Carga horária mín. – máx. (MWmed)</th></tr></thead><tbody>{corpo}</tbody></table></section>"""
+
+
+def gerar(banco: Path, destino: Path, qualidade: dict | None = None) -> Path:
     with duckdb.connect(str(banco), read_only=True) as conn:
         ind = indicadores(conn)
         ano = ind["ano"]
@@ -490,6 +523,7 @@ footer {{ color: #64748b; font-size: 13px; text-align: center; padding-bottom: 3
 {graficos_analises}
 <section class="card"><h2 style="margin-top:0;font-size:18px">Dias mais anômalos (fora de feriados)</h2>
 <p class="nota">Energia comparada com a mediana do mesmo dia da semana nas 8 semanas anteriores.</p>{anomalias}</section>
+{secao_qualidade(qualidade)}
 </main>
 <footer>Fonte: <a href="https://dados.ons.org.br/dataset/curva-carga">ONS · Curva de Carga Horária</a> (CC-BY).
 Pipeline: <a href="https://github.com/Kauan-V-Marques/pipeline-energia-ons">pipeline-energia-ons</a>.</footer>

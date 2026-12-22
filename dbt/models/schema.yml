@@ -1,8 +1,12 @@
 version: 2
 
+# Data contracts: the models read by Power BI and the web report have enforced contracts
+# (column names, types and constraints). A change that breaks the published schema fails the build
+# instead of silently breaking the dashboards downstream.
+
 models:
   - name: stg_carga_horaria
-    description: Curva de carga horária do ONS tipada, sem duplicatas e com lacunas preenchidas.
+    description: ONS hourly load, typed, without duplicates and with the missing hours filled in.
     columns:
       - name: id_subsistema
         data_tests:
@@ -13,60 +17,123 @@ models:
       - name: data_hora
         data_tests: [not_null]
       - name: carga_mwmed
-        description: Carga média na hora (MWmed). Nula só se faltarem duas horas seguidas na origem.
+        description: Mean load in the hour (MWmed). Null only if two hours in a row are missing at the source.
         data_tests: [not_null]
 
   - name: dim_calendario
-    description: Um dia por linha, com feriados nacionais e tipo de dia.
+    description: One row per day, with national holidays and day type.
+    config:
+      contract: {enforced: true}
     columns:
       - name: data
+        data_type: date
+        constraints: [{type: not_null}, {type: primary_key}]
         data_tests: [unique, not_null]
+      - {name: ano, data_type: bigint, constraints: [{type: not_null}]}
+      - {name: trimestre, data_type: bigint}
+      - {name: mes, data_type: bigint, constraints: [{type: not_null}]}
+      - {name: nome_mes, data_type: varchar}
+      - {name: ano_mes, data_type: varchar}
+      - {name: dia, data_type: bigint}
+      - {name: dia_semana, data_type: bigint, constraints: [{type: check, expression: "dia_semana between 1 and 7"}]}
+      - {name: nome_dia_semana, data_type: varchar}
+      - {name: feriado, data_type: varchar, description: Holiday name (null on ordinary days).}
       - name: tipo_dia
+        data_type: varchar
+        constraints: [{type: not_null}]
         data_tests:
           - accepted_values:
               arguments:
                 values: ["Dia útil", "Fim de semana", "Feriado", "Ponto facultativo"]
 
   - name: dim_subsistema
+    description: The four subsystems of the SIN.
+    config:
+      contract: {enforced: true}
     columns:
       - name: id_subsistema
+        data_type: varchar
+        constraints: [{type: not_null}, {type: primary_key}]
         data_tests: [unique, not_null]
+      - {name: nome, data_type: varchar, constraints: [{type: not_null}]}
+      - {name: regiao, data_type: varchar}
+      - {name: estados, data_type: varchar}
 
   - name: fato_carga_horaria
-    description: Fato do modelo estrela, uma linha por subsistema e hora.
+    description: >
+      Fact table of the star schema, one row per subsystem and hour. Incremental: each run reprocesses
+      only the last `dias_reprocessamento` days (the ONS keeps revising the current year) and drops
+      the years outside the configured range.
+    config:
+      contract: {enforced: true}
     columns:
       - name: data
+        data_type: date
+        constraints: [{type: not_null}]
         data_tests:
           - relationships:
               arguments:
                 to: ref('dim_calendario')
                 field: data
+      - {name: hora, data_type: bigint, constraints: [{type: check, expression: "hora between 0 and 23"}]}
+      - {name: data_hora, data_type: timestamp, constraints: [{type: not_null}]}
       - name: id_subsistema
+        data_type: varchar
+        constraints: [{type: not_null}]
         data_tests:
           - relationships:
               arguments:
                 to: ref('dim_subsistema')
                 field: id_subsistema
+      - {name: carga_mwmed, data_type: double, constraints: [{type: not_null}]}
+      - {name: imputado, data_type: boolean, constraints: [{type: not_null}]}
 
   - name: agg_carga_mensal
-    description: Energia mensal por subsistema, com crescimento sobre o ano anterior.
+    description: Monthly energy per subsystem, with growth over the same month of the previous year.
+    columns:
+      - name: crescimento_pct
+        description: Year-over-year growth of the month. Warns (does not fail) on swings above 25%.
+        data_tests:
+          - variacao_dentro_do_limite:
+              arguments:
+                limite: 25
+              config:
+                severity: warn
   - name: agg_sin_horario
-    description: Carga do SIN (soma dos subsistemas) hora a hora.
+    description: SIN load (sum of the subsystems) hour by hour.
   - name: agg_perfil_horario
-    description: Curva típica do dia por tipo de dia e ano.
+    description: Typical daily curve per day type and year.
   - name: agg_picos_sin
-    description: As 10 horas de maior carga do SIN em cada ano.
+    description: The 10 hours with the highest SIN load in each year.
 
   - name: agg_sin_diario
     description: SIN load per day (energy, mean, peak, minimum, load factor and peak hour).
+    config:
+      contract: {enforced: true}
     columns:
       - name: data
+        data_type: date
+        constraints: [{type: not_null}, {type: primary_key}]
         data_tests: [unique, not_null]
+      - {name: ano, data_type: bigint}
+      - {name: mes, data_type: bigint}
+      - {name: dia_semana, data_type: bigint}
+      - {name: nome_dia_semana, data_type: varchar}
+      - {name: tipo_dia, data_type: varchar}
+      - {name: feriado, data_type: varchar}
       - name: energia_gwh
+        data_type: double
+        constraints: [{type: not_null}, {type: check, expression: "energia_gwh > 0"}]
         data_tests: [not_null]
+      - {name: carga_media_mwmed, data_type: double}
+      - {name: carga_maxima_mwmed, data_type: double}
+      - {name: carga_minima_mwmed, data_type: double}
       - name: fator_carga
+        data_type: double
         description: Mean load / peak load of the day, between 0 and 1.
+        constraints: [{type: check, expression: "fator_carga > 0 and fator_carga <= 1"}]
       - name: hora_pico
+        data_type: bigint
         data_tests:
           - accepted_values:
               arguments:

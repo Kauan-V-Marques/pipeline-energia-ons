@@ -13,6 +13,8 @@ vars:
   ano_fim: 2025
   # Acima disso o pipeline falha: muitas horas estimadas indicam problema na origem
   max_horas_imputadas: 100
+  # Incremental load of the fact table: days reprocessed on each run (the ONS revises the current year)
+  dias_reprocessamento: 400
   # Anomaly detection: weeks of the same weekday in the baseline and |z-score| that flags an anomaly
   semanas_linha_base: 8
   limite_z_anomalia: 3.5
@@ -36,3 +38,6 @@ seeds:
     +schema: seeds
     feriados:
       +column_types: { data: date, nome: varchar, tipo: varchar }
+
+flags:
+  send_anonymous_usage_stats: false

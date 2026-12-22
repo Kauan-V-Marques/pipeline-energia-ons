@@ -1,6 +1,6 @@
 """Roda o pipeline inteiro: python -m pipeline [--inicio 2016 --fim 2025]
 
-1. extrai os CSV do ONS
+1. extrai os CSV do ONS e valida o contrato dos dados brutos
 2. gera o calendário de feriados (seed do dbt)
 3. dbt build: modelos + testes de qualidade + análises (sazonalidade, anomalias, previsão)
 4. exporta as tabelas para o Power BI (Parquet)
@@ -14,7 +14,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from pipeline import exportar, extrair, feriados, relatorio
+from pipeline import contrato, exportar, extrair, feriados, qualidade, relatorio
 
 RAIZ = Path(__file__).resolve().parent.parent
 PASTA_RAW = RAIZ / "dados" / "raw"
@@ -53,13 +53,20 @@ def main(argv: list[str] | None = None) -> None:
 
     if not args.sem_download:
         extrair.extrair(anos, PASTA_RAW)
+    relatorios_contrato = contrato.validar_pasta(PASTA_RAW, anos, ano_corrente=date.today().year)
+    contrato.exigir(relatorios_contrato)
     feriados.gerar_seed(anos, RAIZ / "dbt" / "seeds" / "feriados.csv")
 
-    subprocess.run(comando_dbt(args.inicio, args.fim), check=True, cwd=RAIZ / "dbt")
+    # Absolute raw path: the staging view then also works when queried from outside dbt/
+    subprocess.run(comando_dbt(args.inicio, args.fim, PASTA_RAW), check=True, cwd=RAIZ / "dbt")
 
     exportar.exportar(BANCO, RAIZ / "powerbi" / "dados")
-    relatorio.gerar(BANCO, RAIZ / "site" / "index.html")
-    logging.getLogger("pipeline").info("Pronto: powerbi/dados/ e site/index.html atualizados")
+    resumo = qualidade.resumir(BANCO, RAIZ / "dbt" / "target" / "run_results.json", relatorios_contrato)
+    qualidade.salvar(resumo, RAIZ / "site" / "qualidade.json")
+    relatorio.gerar(BANCO, RAIZ / "site" / "index.html", resumo)
+    logging.getLogger("pipeline").info(
+        "Pronto: powerbi/dados/, site/index.html e site/qualidade.json atualizados"
+    )
 
 
 if __name__ == "__main__":

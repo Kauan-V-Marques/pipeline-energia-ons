@@ -11,15 +11,11 @@ import duckdb
 import pytest
 from sintetico import gerar_csvs
 
-from pipeline import exportar, relatorio
+from pipeline import contrato, exportar, qualidade, relatorio
 from pipeline.__main__ import RAIZ, comando_dbt
 
 
-@pytest.fixture(scope="module")
-def banco(tmp_path_factory):
-    pasta = tmp_path_factory.mktemp("e2e")
-    gerar_csvs(pasta / "raw", range(2022, 2025))
-    caminho = pasta / "energia.duckdb"
+def dbt_build(pasta, caminho):
     ambiente = {**os.environ, "ENERGIA_DUCKDB": str(caminho), "DO_NOT_TRACK": "1"}
     resultado = subprocess.run(
         comando_dbt(2022, 2024, pasta_raw=pasta / "raw"),
@@ -29,6 +25,19 @@ def banco(tmp_path_factory):
         text=True,
     )
     assert resultado.returncode == 0, resultado.stdout[-4000:]
+
+
+@pytest.fixture(scope="module")
+def pasta(tmp_path_factory):
+    pasta = tmp_path_factory.mktemp("e2e")
+    gerar_csvs(pasta / "raw", range(2022, 2025))
+    return pasta
+
+
+@pytest.fixture(scope="module")
+def banco(pasta):
+    caminho = pasta / "energia.duckdb"
+    dbt_build(pasta, caminho)
     return caminho
 
 
@@ -82,10 +91,52 @@ def test_feriados_aparecem_como_anomalias_explicadas(banco):
     assert tipos.get("Queda", 0) + tipos.get("Alta", 0) <= 3
 
 
-def test_relatorio_e_exportacao(banco, tmp_path):
-    destino = relatorio.gerar(banco, tmp_path / "site" / "index.html")
+def test_dados_sinteticos_respeitam_o_contrato_bruto(pasta):
+    relatorios = contrato.validar_pasta(pasta / "raw", range(2022, 2025))
+
+    contrato.exigir(relatorios)  # does not raise
+    assert all(r.cobertura == 1 for r in relatorios)
+
+
+def test_contratos_dos_marts_viram_restricoes_no_banco(banco):
+    restricoes = consulta(
+        banco,
+        "SELECT table_name, constraint_type FROM duckdb_constraints() WHERE schema_name = 'main_marts'",
+    )
+    assert ("dim_calendario", "PRIMARY KEY") in restricoes
+    assert ("dim_subsistema", "PRIMARY KEY") in restricoes
+    assert ("agg_sin_diario", "CHECK") in restricoes
+    assert ("fato_carga_horaria", "NOT NULL") in restricoes
+
+
+def test_carga_incremental_e_idempotente(pasta, banco):
+    antes = consulta(banco, "SELECT count(*), sum(carga_mwmed) FROM main_marts.fato_carga_horaria")[0]
+
+    dbt_build(pasta, banco)  # second run: incremental path (only the last days are reprocessed)
+
+    depois = consulta(banco, "SELECT count(*), sum(carga_mwmed) FROM main_marts.fato_carga_horaria")[0]
+    assert depois[0] == antes[0]
+    assert depois[1] == pytest.approx(antes[1])
+
+
+def test_relatorio_e_exportacao(banco, pasta, tmp_path):
+    resumo = qualidade.resumir(
+        banco,
+        RAIZ / "dbt" / "target" / "run_results.json",
+        contrato.validar_pasta(pasta / "raw", range(2022, 2025)),
+    )
+    assert [a["completude_pct"] for a in resumo["anos"]] == [100.0, 100.0, 100.0]
+    assert resumo["dbt"]["testes"].get("fail", 0) == 0
+
+    destino = relatorio.gerar(banco, tmp_path / "site" / "index.html", resumo)
     html = destino.read_text(encoding="utf-8")
-    for trecho in ("Sazonalidade, anomalias e previsão", "previsão para 2025", "Dias mais anômalos"):
+    for trecho in (
+        "Sazonalidade, anomalias e previsão",
+        "previsão para 2025",
+        "Dias mais anômalos",
+        "Qualidade dos dados",
+        "3/3</strong><span>arquivos do ONS dentro do contrato",
+    ):
         assert trecho in html
     assert html.count('class="plotly-graph-div"') == 8
 

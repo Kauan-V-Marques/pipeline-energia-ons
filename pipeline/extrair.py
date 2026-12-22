@@ -6,6 +6,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from pipeline import contrato
+
 log = logging.getLogger("pipeline.extrair")
 
 URL = "https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/curva-carga-ho/CURVA_CARGA_{ano}.csv"
@@ -47,9 +49,17 @@ def baixar_ano(
     pasta.mkdir(parents=True, exist_ok=True)
     conteudo = _ler_com_tentativas(URL.format(ano=ano), abrir, esperar)
 
-    cabecalho = conteudo.decode("utf-8-sig").splitlines()[0].strip()
+    texto = conteudo.decode("utf-8-sig")
+    cabecalho = texto.splitlines()[0].strip()
     if cabecalho != COLUNAS_ESPERADAS:
         raise ValueError(f"Formato inesperado em {ano}: {cabecalho!r}. O ONS mudou o layout?")
+    # Row-level contract (types, subsystems, year, ranges). Year coverage is checked by the pipeline for
+    # the whole folder, because the current year is legitimately incomplete.
+    relatorio = contrato.validar_conteudo(texto, ano, destino.name, ano_completo=False)
+    if not relatorio.valido:
+        raise ValueError(
+            f"{destino.name} viola o contrato dos dados brutos: {'; '.join(relatorio.violacoes)}"
+        )
 
     # Grava em um temporário e renomeia: um download interrompido não deixa arquivo pela metade
     temporario = destino.with_suffix(".parcial")

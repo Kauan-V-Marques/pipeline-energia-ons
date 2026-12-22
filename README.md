@@ -19,6 +19,7 @@
   <a href="#what-the-data-quality-tests-found">Data quality findings</a> ·
   <a href="#results">Results</a> ·
   <a href="#seasonality-anomalies-and-forecast">Seasonality, anomalies and forecast</a> ·
+  <a href="#data-contracts-and-observability">Data contracts</a> ·
   <a href="#power-bi">Power BI</a> ·
   <a href="#how-to-run">How to run</a> ·
   <a href="#tests">Tests</a>
@@ -41,24 +42,26 @@ backtested forecast), and delivers the result in two formats:
 ```mermaid
 flowchart LR
     ONS[(ONS public bucket<br/>one CSV per year)] -->|extrair.py| RAW[dados/raw]
-    RAW -->|dbt · staging| STG[stg_carga_horaria<br/>typing · duplicates · gaps]
+    RAW -->|contrato.py| C{raw data<br/>contract}
+    C -->|dbt · staging| STG[stg_carga_horaria<br/>typing · duplicates · gaps]
     SEED[seeds<br/>holidays · subsystems] --> MARTS
-    STG -->|dbt · marts| MARTS[star schema<br/>+ aggregations]
+    STG -->|dbt · incremental| MARTS[star schema with<br/>enforced contracts<br/>+ aggregations]
     MARTS -->|dbt · SQL analyses| AN[seasonality<br/>anomaly detection]
     MARTS -->|dbt · Python models| FC[forecast + backtest<br/>calendar effects]
-    AN & FC --> T{38 data tests}
+    AN & FC --> T{39 data tests}
     T --> PQ[Parquet] --> PBI[Power BI<br/>TMDL model]
     T --> WEB[Web report<br/>GitHub Pages]
+    T --> QJ[qualidade.json<br/>run summary]
 ```
 
 | Layer | What it does |
 |---|---|
-| **Extraction** | Downloads 10 years of CSV files, checks each file's layout and writes atomically (no half-written files), retrying transient network errors. The current year is always downloaded again |
+| **Extraction** | Downloads 10 years of CSV files, retrying transient network errors, validates every row against the **raw data contract** and writes atomically (no half-written files). The current year is always downloaded again |
 | **Staging** | Types the columns, merges duplicated hours and **fills hours without a reading** with the mean of their neighbours, flagging each one as estimated |
-| **Marts** | Star schema: `fato_carga_horaria`, `dim_calendario` (national holidays and day type) and `dim_subsistema`, plus monthly energy with year-over-year growth, typical daily curve, hourly and daily SIN load and yearly peaks |
+| **Marts** | Star schema: `fato_carga_horaria` (**incremental**), `dim_calendario` (national holidays and day type) and `dim_subsistema`, plus monthly energy with year-over-year growth, typical daily curve, hourly and daily SIN load and yearly peaks. The models Power BI reads have **enforced dbt contracts** |
 | **Analyses** | Monthly seasonality index per region, weekly profile, **anomaly detection** on daily energy and a **daily forecast** written as dbt Python models (see [below](#seasonality-anomalies-and-forecast)) |
-| **Tests** | 38 dbt data tests: uniqueness, nulls, accepted values, referential integrity, **every day with 96 readings**, plausible load, cap on estimated hours, daily-vs-hourly reconciliation and a test that **fails the build if the forecast stops beating the naive baseline** |
-| **Delivery** | Parquet for Power BI, an HTML report with Plotly, and a monthly scheduled GitHub Actions run that publishes the report and commits the new data |
+| **Tests** | 39 dbt data tests: uniqueness, nulls, accepted values, referential integrity, **every day with 96 readings**, plausible load, cap on estimated hours, daily-vs-hourly reconciliation and a test that **fails the build if the forecast stops beating the naive baseline** |
+| **Delivery** | Parquet for Power BI, an HTML report with Plotly, a `qualidade.json` run summary, and a monthly scheduled GitHub Actions run that publishes the report and commits the new data |
 
 ## What the data quality tests found
 
@@ -121,6 +124,28 @@ The model under-forecast 2025 by ~2.4% on average (the record heat of February-M
 2026: **707 TWh (+1.4%)**. The `assert_previsao_supera_ingenuo` test fails the build if the model ever stops
 beating the baseline by at least 10%.
 
+## Data contracts and observability
+
+Data quality is enforced at three layers, and every check fails the run before bad data reaches a
+dashboard:
+
+| Layer | Contract | Where |
+|---|---|---|
+| **Raw files** | Exact header, 4 fields per row, known subsystem, hourly timestamp inside the file's year, numeric load in [0, 100 GW], and ≥ 99% of the year's hours for closed years (catches truncated downloads). Every violation is listed with line numbers, not just the first | [`pipeline/contrato.py`](pipeline/contrato.py), on download and again on the whole folder before dbt (`python -m pipeline.contrato` runs it standalone) |
+| **Published models** | `fato_carga_horaria`, `dim_calendario`, `dim_subsistema` and `agg_sin_diario` have **enforced dbt model contracts**: column names and types are fixed, and primary keys, `not null` and `check` constraints (hour in 0-23, load factor in (0, 1], ...) become real constraints in DuckDB. A change that would break the Power BI schema fails the build | [`dbt/models/schema.yml`](dbt/models/schema.yml) |
+| **Data tests** | 39 dbt tests, including reconciliation between the daily and hourly marts and a `warn`-severity check on year-over-year monthly swings above 25% (a reviewable signal, not a hard stop) | `dbt/tests`, `dbt/macros` |
+
+**Incremental load.** `fato_carga_horaria` is an incremental model (`delete+insert` on subsystem + hour):
+after the first load, each run only reprocesses the last 400 days, since the ONS keeps revising the
+current year, and drops the years that fall outside the configured range. `dbt build --full-refresh`
+rebuilds it from scratch. The end-to-end test runs the build twice to prove the incremental path is
+idempotent.
+
+**Run summary.** Each run writes `site/qualidade.json`, published next to the report, with the raw
+contract result per file, the dbt test results (from `run_results.json`) and per-year completeness,
+estimated hours, source duplicates and load range. The report shows it in its "Qualidade dos dados"
+section.
+
 ## Power BI
 
 The semantic model lives in [`powerbi/`](powerbi), in **TMDL** (Power BI's official text format, which
@@ -164,10 +189,11 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 python -m pipeline                 # extraction + dbt build + Parquet + report
 python -m pipeline --sem-download  # reuse the CSV files already in dados/raw
+python -m pipeline.contrato        # only validate the raw files against the contract
 ```
 
-The DuckDB database is written to `dados/energia.duckdb` (override with `ENERGIA_DUCKDB`) and the report
-to `site/index.html`. To browse the models and their lineage:
+The DuckDB database is written to `dados/energia.duckdb` (override with `ENERGIA_DUCKDB`), the report
+to `site/index.html` and the run summary to `site/qualidade.json`. To browse the models and their lineage:
 
 ```bash
 cd dbt
@@ -177,13 +203,14 @@ dbt docs generate --profiles-dir . && dbt docs serve --profiles-dir .
 ## Tests
 
 - **Python (pytest):** Easter and movable holidays, the Black Consciousness Day rule (national since 2024),
-  extraction against a fake server (download, cache, unexpected layout, retries), the CLI, the Parquet
-  export, and the forecast model (it must recover known effects from a synthetic series, beat the naive
+  extraction against a fake server (download, cache, unexpected layout, retries), every rule of the raw
+  data contract, the dbt run-results summary, the CLI, the Parquet export, and the forecast model (it must recover known effects from a synthetic series, beat the naive
   baseline and produce ordered intervals)
 - **End-to-end:** `tests/test_dbt_e2e.py` writes three years of synthetic ONS-like CSV files, runs the real
-  `dbt build` (all models and data tests) into a temporary DuckDB file and renders the report, so the whole
-  pipeline is tested without network access
-- **dbt:** 56 nodes (models, seeds and 38 data tests)
+  `dbt build` (all models and data tests) into a temporary DuckDB file, checks that the model contracts became
+  database constraints, runs the build again to prove the incremental load is idempotent, and renders the
+  report with its quality section, so the whole pipeline is tested without network access
+- **dbt:** 57 nodes (16 models, 2 seeds and 39 data tests)
 - **Power BI:** TMDL validation and a check that the TMDL view script is in sync with the model
 
 ## Data credits
@@ -202,7 +229,7 @@ Attribution (CC-BY) license.
 <summary>Resumo em português</summary>
 
 Pipeline **ELT** com 10 anos de carga horária do ONS (CC-BY): extração em Python, staging e modelo estrela
-com **dbt + DuckDB**, 38 testes de qualidade (que pegaram uma leitura zero na entrada do horário de verão de
+com **dbt + DuckDB**, contratos de dados (arquivos brutos e modelos publicados), carga incremental, 39 testes de qualidade (que pegaram uma leitura zero na entrada do horário de verão de
 2018, agora tratada como lacuna), análises de sazonalidade, detecção de anomalias (greve dos caminhoneiros,
 pandemia) e uma previsão diária em modelos Python do dbt que supera a referência ingênua em 21% no backtest
 de 2025. Entrega em Parquet para um **modelo do Power BI em TMDL** (validado no CI com a biblioteca TOM da
