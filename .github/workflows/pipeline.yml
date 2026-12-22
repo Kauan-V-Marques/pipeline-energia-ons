@@ -66,6 +66,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs: pipeline
     runs-on: ubuntu-latest
+    # One Pages deployment at a time: pushes in quick succession queue instead of failing
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
