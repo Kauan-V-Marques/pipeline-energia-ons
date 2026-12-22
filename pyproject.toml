@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Pipeline de dados da carga de energia do Brasil (ONS): extracao, dbt + DuckDB, testes de qualidade, Power BI e relatorio web"
 requires-python = ">=3.11"
 dependencies = [
-    "duckdb>=1.1,<2",
+    "duckdb>=1.1,<3",
     "dbt-core>=1.10,<2",
     "dbt-duckdb>=1.10,<2",
     "plotly>=6,<8",
