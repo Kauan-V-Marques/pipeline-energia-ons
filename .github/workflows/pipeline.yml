@@ -57,7 +57,7 @@ jobs:
           git add powerbi/dados dbt/seeds/feriados.csv
           git diff --cached --quiet || git commit -m "Dados do ONS atualizados" && git push
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main'
         with:
           path: site
