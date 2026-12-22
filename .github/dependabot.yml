@@ -1,0 +1,28 @@
+version: 2
+updates:
+  # Keep the GitHub Actions used by the pipeline workflow up to date
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci
+
+  # Python dependencies declared in pyproject.toml (duckdb, dbt, plotly, ...)
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: build
+    groups:
+      dbt:
+        patterns: ["dbt-*"]
+
+  # .NET validator for the Power BI TMDL model
+  - package-ecosystem: nuget
+    directory: /powerbi/validar
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: build
