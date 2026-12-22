@@ -28,6 +28,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--fim", type=int, default=date.today().year - 1, help="último ano completo")
     parser.add_argument("--sem-download", action="store_true")
     args = parser.parse_args(argv)
+    if args.inicio > args.fim:
+        parser.error(f"--inicio ({args.inicio}) não pode ser maior que --fim ({args.fim})")
     anos = range(args.inicio, args.fim + 1)
 
     if not args.sem_download:
