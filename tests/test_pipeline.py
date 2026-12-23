@@ -1,3 +1,4 @@
+import http.client
 import io
 import urllib.error
 from datetime import date
@@ -87,6 +88,13 @@ def test_layout_diferente_interrompe_sem_deixar_arquivo(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_arquivo_vazio_tem_erro_claro(tmp_path):
+    with pytest.raises(ValueError, match="arquivo vazio"):
+        extrair.baixar_ano(2024, tmp_path, abrir=ServidorFalso(b""))
+
+    assert list(tmp_path.iterdir()) == []
+
+
 class ServidorInstavel(ServidorFalso):
     """Falha nas primeiras chamadas com o erro dado e depois responde normalmente."""
 
@@ -114,6 +122,22 @@ def test_repete_o_download_em_falha_passageira(tmp_path):
     assert destino.read_bytes() == CSV_OK
     assert len(servidor.urls) == 3
     assert esperas == [2, 4]
+
+
+def test_repete_quando_a_conexao_cai_no_meio_do_arquivo(tmp_path):
+    class RespostaCortada(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b"id_sub", 1000)
+
+    respostas = [RespostaCortada(), io.BytesIO(CSV_OK)]
+    esperas: list[float] = []
+
+    destino = extrair.baixar_ano(
+        2024, tmp_path, abrir=lambda url, timeout: respostas.pop(0), esperar=esperas.append
+    )
+
+    assert destino.read_bytes() == CSV_OK
+    assert esperas == [2]
 
 
 def test_nao_repete_erro_http_do_cliente(tmp_path):

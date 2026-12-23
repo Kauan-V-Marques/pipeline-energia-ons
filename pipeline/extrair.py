@@ -1,5 +1,6 @@
 """Extração: baixa a curva de carga horária do bucket público do ONS (licença CC-BY)."""
 
+import http.client
 import logging
 import time
 import urllib.error
@@ -28,7 +29,8 @@ def _ler_com_tentativas(url: str, abrir, esperar=time.sleep, tentativas: int = T
             if erro.code < 500 or tentativa == tentativas:
                 raise
             motivo = f"HTTP {erro.code}"
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as erro:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as erro:
+            # HTTPException cobre IncompleteRead: conexão que cai no meio do arquivo
             if tentativa == tentativas:
                 raise
             motivo = str(erro)
@@ -50,6 +52,8 @@ def baixar_ano(
     conteudo = _ler_com_tentativas(URL.format(ano=ano), abrir, esperar)
 
     texto = conteudo.decode("utf-8-sig")
+    if not texto.strip():
+        raise ValueError(f"{destino.name}: o ONS devolveu um arquivo vazio")
     cabecalho = texto.splitlines()[0].strip()
     if cabecalho != COLUNAS_ESPERADAS:
         raise ValueError(f"Formato inesperado em {ano}: {cabecalho!r}. O ONS mudou o layout?")
