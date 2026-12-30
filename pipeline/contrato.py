@@ -183,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inicio", type=int, default=2016)
     parser.add_argument("--fim", type=int, default=date.today().year - 1)
     args = parser.parse_args(argv)
+    if args.inicio > args.fim:  # an empty range would validate nothing and still report success
+        parser.error(f"--inicio ({args.inicio}) não pode ser maior que --fim ({args.fim})")
     relatorios = validar_pasta(args.pasta, range(args.inicio, args.fim + 1), ano_corrente=date.today().year)
     for r in relatorios:
         estado = "ok" if r.valido else "VIOLADO"

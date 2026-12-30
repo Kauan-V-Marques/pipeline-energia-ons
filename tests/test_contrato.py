@@ -111,6 +111,14 @@ def test_cli_do_contrato(tmp_path):
     assert contrato.main(["--pasta", str(tmp_path), "--inicio", "2022", "--fim", "2023"]) == 1
 
 
+def test_cli_do_contrato_rejeita_intervalo_invertido(tmp_path, capsys):
+    with pytest.raises(SystemExit) as erro:
+        contrato.main(["--pasta", str(tmp_path), "--inicio", "2024", "--fim", "2020"])
+
+    assert erro.value.code == 2
+    assert "não pode ser maior que --fim" in capsys.readouterr().err
+
+
 class Servidor:
     def __init__(self, conteudo: bytes):
         self.conteudo = conteudo
